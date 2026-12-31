@@ -6,20 +6,23 @@ aquietone, Kroaking, dlilah, ...
 
 Tracker lua script for all the good stuff to have on Project Lazarus server.
 ]]
-local meta			= {version = '3.7.2', name = string.match(string.gsub(debug.getinfo(1, 'S').short_src, '\\init.lua', ''), "[^\\]+$")}
+local meta			= {version = '3.8.0', name = string.match(string.gsub(debug.getinfo(1, 'S').short_src, '\\init.lua', ''), "[^\\]+$")}
 local mq			= require('mq')
 local ImGui			= require('ImGui')
 local bisConfig		= require('bis')
 local spellConfig	= require('spells')
+local client		= require('bisclient')
 local PackageMan	= require('mq/PackageMan')
 local icons			= require('mq/icons')
 local sql			= PackageMan.Require('lsqlite3')
-local dbpath		= string.format('%s\\%s', mq.TLO.MacroQuest.Path('resources')(), 'lazbis.db')
+local dbpath		= client.dbPath('lazbis.db')
 local ok, actors	= pcall(require, 'actors')
 if not ok then
 	printf('Your version of MacroQuest does not support Lua Actors, exiting.')
 	mq.exit()
 end
+client.waitInGame()
+meta.toon, meta.class = mq.TLO.Me.CleanName(), mq.TLO.Me.Class()
 
 -- UI States
 local openGUI		= true
@@ -50,6 +53,7 @@ local selectedItemList	= bisConfig.ItemLists[bisConfig.DefaultItemList.group][bi
 local itemList			= bisConfig.sebilis
 local selectionChanged	= true
 local firstTimeLoad		= true
+local fullSearch		= false	-- Hailstone: ask for everything again, as somebody came online
 local settings			= {ShowSlots=true,ShowMissingOnly=false,AnnounceNeeds=false,AnnounceChannel='Group',Locked=false}
 local orderedSkills		= {'Baking', 'Blacksmithing', 'Brewing', 'Fletching', 'Jewelry Making', 'Pottery', 'Tailoring'}
 local recipeQuestIdx	= 1
@@ -126,9 +130,11 @@ local broadcast			= '/e3bca'
 local selectedBroadcast	= 1
 local rebroadcast		= false
 local isBackground		= false
+local startedInBackground = false
+local autoStarted		= false	-- Hailstone: started by another character, so it ends with that one's window
 local dumpInv			= false
 local grouponly			= false
-local argopts			= {['0']=function() isBackground=true end, debug=function() debug = true end, dumpinv=function() dumpInv = true end, group=function() grouponly = true broadcast = '/e3bcg' if not mq.TLO.Plugin('mq2mono')() then broadcast = '/dgge' end end}
+local argopts			= {['0']=function() isBackground=true end, debug=function() debug = true end, dumpinv=function() dumpInv = true end, auto=function() autoStarted = true end, group=function() grouponly = true broadcast = '/e3bcg' if not mq.TLO.Plugin('mq2mono')() then broadcast = '/dgge' end end}
 local debug				= false
 if not mq.TLO.Plugin('mq2mono')() then broadcast = '/dge' end
 
@@ -176,12 +182,15 @@ local function addCharacter(name, class, offline, show, msg)
 		table.sort(sortedGroup, function(a,b) return a < b end)
 		if msg then
 			selectionChanged = true
+			fullSearch = client.isHailstone()
 			msg:send({id='hello',Name=mq.TLO.Me(),Class=mq.TLO.Me.Class.Name()})
 		end
 	elseif msg and group[name].Offline then
 		if debug then printf('Add character: Name=%s Class=%s Offline=%s Show=%s, Msg=%s', name, class, offline, show, msg) end
 		group[name].Offline = false
 		group[name].PingTime=mq.gettime()
+		-- Characters are found while running there, so the offline data may have been loaded already
+		if client.isHailstone() then selectionChanged, fullSearch = true, true end
 		if selectedBroadcast == 1 or (selectedBroadcast == 3 and mq.TLO.Group.Member(name)()) then
 			group[name].Show = true
 		end
@@ -189,6 +198,7 @@ local function addCharacter(name, class, offline, show, msg)
 end
 
 local function simpleExec(stmt)
+	if client.defer(simpleExec, stmt) then return end
 	repeat
 		local result = db:exec(stmt)
 		if result ~= 0 then printf('Result: %s', result) end
@@ -272,6 +282,7 @@ end
 local function initDB()
 	db = sql.open(dbpath)
 	if db then
+		if client.isHailstone() then db:busy_timeout(100) end
 		db:exec("PRAGMA journal_mode=WAL;")
 		initTables()
 		initSettings()
@@ -284,6 +295,7 @@ local function exec(stmt, name, category, action)
 		if debug then printf('Exec: %s', wrappedStmt) end
 		local result = db:exec(wrappedStmt)
 		if result == sql.BUSY then
+			db:exec('ROLLBACK') -- or the next BEGIN fails
 			print('\arDatabase was Busy!') mq.delay(math.random(100,1000))
 		elseif result ~= sql.OK then
 			printf('\ar%s failed for name: %s, category: %s, result: %s\n%s', action, name, category, result, wrappedStmt)
@@ -321,7 +333,7 @@ local function resolveInvSlot(invslot)
 	if numberinvslot >= 23 then
 		return ' (in bag'..invslot - 22 ..')'
 	else
-		return ' ('..mq.TLO.InvSlot(invslot).Name()..')'
+		return ' ('..(mq.TLO.InvSlot(invslot).Name() or invslot)..')'
 	end
 end
 
@@ -449,6 +461,10 @@ local function dumpSpells(name, spells)
 	exec(stmt, name, 'Spells', 'inserted')
 end
 
+local function countItem(search)
+	return (mq.TLO.FindItemCount(search)() or 0) + (mq.TLO.FindItemBankCount(search)() or 0)
+end
+
 local function searchItemsInList(list)
 	local classItems = bisConfig[list][mq.TLO.Me.Class.Name()]
 	local templateItems = bisConfig[list].Template
@@ -484,7 +500,7 @@ local function searchItemsInList(list)
 						local searchString = itemName
 						local findItem = mq.TLO.FindItem(searchString)
 						local findItemBank = mq.TLO.FindItemBank(searchString)
-						local count = mq.TLO.FindItemCount(searchString)() + mq.TLO.FindItemBankCount(searchString)()
+						local count = countItem(searchString)
 						if slot == 'PSAugSprings' and itemName == '39071' and currentResult < 3 then
 							currentResult = 0
 						end
@@ -500,20 +516,20 @@ local function searchItemsInList(list)
 				end
 			else
 				local searchString = item
-				currentResult = currentResult + mq.TLO.FindItemCount(searchString)() + mq.TLO.FindItemBankCount(searchString)()
+				currentResult = currentResult + countItem(searchString)
 				currentSlot = mq.TLO.FindItem(searchString).ItemSlot() or (mq.TLO.FindItemBank(searchString)() and 'Bank') or ''
 			end
 			if slot ~= 'Wrists' then
 				if currentResult == 0 and bisConfig[list].Visible and bisConfig[list].Visible[slot] then
 					local compItem = bisConfig[list].Visible[slot]
-					componentResult = mq.TLO.FindItemCount(compItem)() + mq.TLO.FindItemBankCount(compItem)()
+					componentResult = countItem(compItem)
 					currentSlot = mq.TLO.FindItem(compItem).ItemSlot() or (mq.TLO.FindItemBank(compItem)() and 'Bank') or ''
 				end
 				results[slot] = {count=currentResult, invslot=currentSlot, componentcount=componentResult>0 and componentResult or nil, actualname=actualName}
 			else
 				if bisConfig[list].Visible and bisConfig[list].Visible['Wrists'] then
 					local compItem = bisConfig[list].Visible[slot]
-					componentResult = mq.TLO.FindItemCount(compItem)() + mq.TLO.FindItemBankCount(compItem)()
+					componentResult = countItem(compItem)
 					if results['Wrist1'].count == 0 and componentResult >= 1 then
 						results['Wrist1'].count = 1 results['Wrist1'].componentcount = 1
 						componentResult = componentResult - 1
@@ -557,6 +573,8 @@ local function loadMissingSpells()
 	return missingSpells
 end
 
+local populateDZInfo
+
 -- Actor message handler
 local function actorCallback(msg)
 	local content = msg()
@@ -566,6 +584,14 @@ local function actorCallback(msg)
 		if content.group and content.group ~= mq.TLO.Group.Leader() then return end
 		if isBackground then return end
 		addCharacter(content.Name, content.Class, false, true, msg)
+	elseif content.id == 'whois' then
+		-- Hailstone: a window looks for the characters which already run the script
+		if content.group and content.group ~= mq.TLO.Group.Leader() then return end
+		if content.Name == mq.TLO.Me.CleanName() then return end
+		msg:send({id='hello',Name=mq.TLO.Me.CleanName(),Class=mq.TLO.Me.Class.Name(),group=content.group})
+	elseif content.id == 'stop' then
+		if content.group and content.group ~= mq.TLO.Group.Leader() then return end
+		if isBackground and autoStarted and content.Name ~= meta.toon then mq.exit() end
 	elseif content.id == 'search' then
 		if debug then printf('=== MSG: id=%s list=%s', content.id, content.list) end
 		if content.group and content.group ~= mq.TLO.Group.Leader() then return end
@@ -648,6 +674,8 @@ local function actorCallback(msg)
 		end
 	elseif content.id == 'searchspells' then
 		if content.group and content.group ~= mq.TLO.Group.Leader() then return end
+		-- The script can have run for hours there, so spells may have been scribed since
+		if client.isHailstone() then spellData = {} end
 		msg:send({id='spellsresult', missingSpells=loadMissingSpells(), Name=mq.TLO.Me.CleanName(), group=content.group})
 	elseif content.id == 'spellsresult' then
 		if content.group and content.group ~= mq.TLO.Group.Leader() then return end
@@ -657,6 +685,7 @@ local function actorCallback(msg)
 		dumpSpells(content.Name, groupSpellData[content.Name])
 	elseif content.id == 'dzquery' then
 		if content.group and content.group ~= mq.TLO.Group.Leader() then return end
+		if client.isHailstone() then populateDZInfo() end
 		msg:send({id='dzresult', lockouts=dzInfo[mq.TLO.Me.CleanName()], Name=mq.TLO.Me.CleanName(), group=content.group})
 	elseif content.id == 'dzresult' then
 		if content.group and content.group ~= mq.TLO.Group.Leader() then return end
@@ -672,7 +701,7 @@ local function actorCallback(msg)
 		if not group[content.Name] then return end
 		if isBackground then return end
 		group[content.Name].Offline = false
-		group[content.Name].PingTime = content.time
+		group[content.Name].PingTime = mq.gettime()
 		if debug then printf('char pingtime updated %s %s', content.Name, content.time) end
 	end
 end
@@ -681,7 +710,8 @@ local function changeBroadcastMode(tempBroadcast)
 	local origBroadcast = broadcast
 
 	local bChanged = false
-	if not grouponly then
+	-- On Hailstone everyone keeps running, the group is only a filter
+	if not grouponly and not client.isHailstone() then
 		if not mq.TLO.Plugin('mq2mono')() then
 			if tempBroadcast == 3 and broadcast ~= '/dgge' then
 				broadcast = '/dgge'
@@ -743,6 +773,14 @@ local function getItemColor(slot, count, visibleCount, componentCount)
 	return { count > 0 and 0 or 1, (count > 0 or visibleCount > 0) and 1 or 0, .1 }
 end
 
+local function showItem(itemName, squelch)
+	if client.isHailstone() then
+		client.showItem(itemName)
+	else
+		mq.cmdf('%s/link %s', squelch and '/squelch ' or '', itemName)
+	end
+end
+
 local function slotRow(slot, tmpGear)
 	-- local realSlot = slot ~= 'Wrists2' and slot or 'Wrists'
 	local realSlot = slot
@@ -780,7 +818,7 @@ local function slotRow(slot, tmpGear)
 						ImGui.Text('%s%s%s', itemName, settings.ShowSlots and resolvedInvSlot or '', lootDropper and ' ('..lootDropper..')' or '')
 						ImGui.PopStyleColor()
 						if ImGui.IsItemHovered() and ImGui.IsMouseClicked(ImGuiMouseButton.Left) then
-							mq.cmdf('/link %s', itemName)
+							showItem(itemName)
 						end
 					else
 						local lootDropper = color[2] == 0 and bisConfig.LootDroppers[actualName]
@@ -795,7 +833,7 @@ local function slotRow(slot, tmpGear)
 							ImGui.EndTooltip()
 						end
 						if ImGui.IsItemHovered() and ImGui.IsMouseClicked(ImGuiMouseButton.Left) then
-							mq.cmdf('/squelch /link %s', itemName)
+							showItem(itemName, true)
 						end
 					end
 				end
@@ -962,7 +1000,7 @@ end
 
 local function getAnnounceChannel()
 	if settings.AnnounceChannel == 'Raid' then
-		if mq.TLO.Raid.Members() > 0 then return '/rs ' else return '/g ' end
+		if (mq.TLO.Raid.Members() or 0) > 0 then return '/rs ' else return '/g ' end
 	elseif settings.AnnounceChannel == 'Group' then
 		return '/g '
 	elseif settings.AnnounceChannel == 'Guild' then
@@ -1083,6 +1121,12 @@ local function drawCharacterMenus()
 	end
 end
 
+local function closeBIS()
+	if client.isHailstone() then return end -- the main loop ends or goes back to the background
+	mq.cmdf('%s /lua stop %s', broadcast, meta.name)
+	mq.exit()
+end
+
 local WINDOW_FLAGS = ImGuiWindowFlags.HorizontalScrollbar
 local classes = {Bard='BRD',Beastlord='BST',Berserker='BER',Cleric='CLR',Druid='DRU',Enchanter='ENC',Magician='MAG',Monk='MNK',Necromancer='NEC',Paladin='PAL',Ranger='RNG',Rogue='ROG',['Shadow Knight']='SHD',Shaman='SHM',Warrior='WAR',Wizard='WIZ'}
 local function bisGUI()
@@ -1097,7 +1141,7 @@ local function bisGUI()
 	end
 	if shouldDrawGUI then
 		if minimizedGUI then
-			if ImGui.ImageButton('MinimizeLazBis', iconImg:GetTextureID(), ImVec2(30, 30)) then
+			if iconImg and ImGui.ImageButton('MinimizeLazBis', iconImg:GetTextureID(), ImVec2(30, 30)) or not iconImg and ImGui.Button('BIS') then
 				minimizedGUI = false
 			end
 			if ImGui.IsItemHovered() then
@@ -1363,7 +1407,7 @@ local function bisGUI()
 							ImGui.PopID()
 						end
 					end
-					if not hadEmpties then
+					if not hadEmpties and niceImg then
 						ImGui.ImageButton('NiceButton', niceImg:GetTextureID(), ImVec2(200, 200),ImVec2(0.0,0.0), ImVec2(.55, .7))
 					end
 					ImGui.EndTabItem()
@@ -1480,7 +1524,7 @@ local function bisGUI()
 					-- Horizontally scrollable region holding one table per character
 					ImGui.BeginChild('SpellsScrollRegion', -1, SPELL_TABLE_HEIGHT + 55, false, ImGuiWindowFlags.HorizontalScrollbar)
 					ImGui.BeginGroup()
-					ImGui.Text('%s', mq.TLO.Me.CleanName())
+					ImGui.Text('%s', mq.TLO.Me.CleanName() or meta.toon)
 					if ImGui.BeginTable('Spells', 2, bit32.bor(ImGuiTableFlags.BordersInner, ImGuiTableFlags.RowBg, ImGuiTableFlags.NoSavedSettings, ImGuiTableFlags.ScrollY), spellColumnWidth, SPELL_TABLE_HEIGHT) then
 						ImGui.TableSetupScrollFreeze(0, 1)
 						ImGui.TableSetupColumn('Name', bit32.bor(ImGuiTableColumnFlags.WidthStretch), 2, 2)
@@ -1490,8 +1534,8 @@ local function bisGUI()
 						for _,level in ipairs({71,70,69,68,67,66}) do
 							ImGui.TableNextRow()
 							ImGui.TableNextColumn()
-							if ImGui.TreeNodeEx(level..'##'..mq.TLO.Me.CleanName(), bit32.bor(ImGuiTreeNodeFlags.SpanFullWidth, ImGuiTreeNodeFlags.DefaultOpen)) then
-								local levelSpells = spellConfig[mq.TLO.Me.Class()][level]
+							if ImGui.TreeNodeEx(level..'##'..(mq.TLO.Me.CleanName() or meta.toon), bit32.bor(ImGuiTreeNodeFlags.SpanFullWidth, ImGuiTreeNodeFlags.DefaultOpen)) then
+								local levelSpells = spellConfig[mq.TLO.Me.Class() or meta.class][level]
 								for _,spellName in ipairs(levelSpells) do
 									local spellDetails = splitToTable(spellName, '|')
 									spellName = spellDetails[1]
@@ -1617,8 +1661,7 @@ local function bisGUI()
 	end
 	ImGui.End()
 	if not openGUI and not minimizedGUI then
-		mq.cmdf('%s /lua stop %s', broadcast, meta.name)
-		mq.exit()
+		closeBIS()
 	end
 end
 
@@ -1627,32 +1670,45 @@ local function resolveGroupId()
 end
 
 local function searchAll()
-	if currentTab == 'Gear' or firstTimeLoad then
+	local everything = firstTimeLoad or fullSearch
+	fullSearch = false
+	if currentTab == 'Gear' or everything then
 		for _, char in ipairs(group) do
 			if not char.Offline then
 				actor:send({character=char.Name}, {id='search', list=selectedItemList.id, group=resolveGroupId()})
-				if selectedItemList.id == 'questitems' or firstTimeLoad then actor:send({character=char.Name}, {id='tsquery'}) end
+				if selectedItemList.id == 'questitems' or everything then actor:send({character=char.Name}, {id='tsquery'}) end
 			end
 		end
 	end
-	if currentTab == 'Empties' or firstTimeLoad then
+	if currentTab == 'Empties' or everything then
 		for _, char in ipairs(group) do
 			if not char.Offline then actor:send({character=char.Name}, {id='searchempties', group=resolveGroupId()}) end
 		end
 	end
-	if currentTab == 'Spells' or firstTimeLoad then
+	if currentTab == 'Spells' or everything then
 		for _, char in ipairs(group) do
 			if not char.Offline then actor:send({character=char.Name}, {id='searchspells', group=resolveGroupId()}) end
 		end
 	end
-	if currentTab == 'Lockouts' or firstTimeLoad then
+	if currentTab == 'Lockouts' or everything then
 		for _, char in ipairs(group) do
 			if not char.Offline then actor:send({character=char.Name}, {id='dzquery', group=resolveGroupId()}) end
 		end
 	end
 end
 
+-- Has the other characters run the script
+local function startOthers()
+	if client.isHailstone() then
+		actor:send({id='whois', Name=meta.toon, group=resolveGroupId()})
+		if not client.canBroadcast() then return end
+	end
+	mq.cmdf('%s /lua run %s 0%s%s%s', broadcast, meta.name, resolveGroupId() and ' group' or '', debug and ' debug' or '', client.isHailstone() and ' auto' or '')
+end
+
 local function doPing()
+	-- Finds characters which logged in later
+	if client.isHailstone() then actor:send({id='whois', Name=meta.toon, group=resolveGroupId()}) end
 	for _,char in ipairs(group) do
 		if not char.Offline then actor:send({character=char.Name}, {id='pingreq', group=resolveGroupId()}) end
 	end
@@ -1798,6 +1854,7 @@ local function writeAllItemLists()
 end
 
 local function zonedCallback()
+	client.waitInGame()
 	local zone = mq.TLO.Zone.ShortName()
 	-- Load item list for specific zone if inside raid instance for that zone
 	if bisConfig.ZoneMap[zone] then
@@ -1814,6 +1871,8 @@ end
 
 local function bisCommand(...)
 	local args = {...}
+	-- Hailstone: opens the window of a character which runs in the background
+	if isBackground then isBackground = false return end
 	if args[1] == 'missing' then
 		local missingSpellsText = {}
 		local classSpells = spellConfig[mq.TLO.Me.Class()]
@@ -1845,12 +1904,16 @@ local function bisCommand(...)
 	end
 end
 
-local function populateDZInfo()
-	mq.TLO.Window('DynamicZoneWnd').DoOpen()
-	mq.delay(1)
-	mq.TLO.Window('DynamicZoneWnd').DoClose()
-	mq.delay(1)
+populateDZInfo = function()
+	-- Hailstone's list can be read without opening the window
+	if not client.isHailstone() then
+		mq.TLO.Window('DynamicZoneWnd').DoOpen()
+		mq.delay(1)
+		mq.TLO.Window('DynamicZoneWnd').DoClose()
+		mq.delay(1)
+	end
 	for _,category in ipairs({'Raid','TwoGroupRaid','Group','OldRaids'}) do
+		dzInfo[mq.TLO.Me.CleanName()][category] = {}
 		for _,dz in ipairs(DZ_NAMES[category]) do
 			local idx = mq.TLO.Window('DynamicZoneWnd/DZ_TimerList').List(dz.lockout,dz.index or 2)()
 			if idx then
@@ -1870,24 +1933,48 @@ local function resolveArgs(args)
 			argopts[arg]()
 		end
 	end
-	if not isBackground then
+	if not isBackground or dumpInv then
 		initDB()
 	else
 		openGUI = false
 	end
 	if dumpInv then
 		writeAllItemLists()
-		mq.exit()
+		if not isBackground then mq.exit() end
+		db:close()
 	end
 	if isBackground then openGUI = false end
+end
+
+local CHAT_EVENTS = {'meSayItems', 'sayItems', 'rsayItems', 'rMeSayItems', 'gsayItems', 'gMeSayItems', 'zoned'}
+
+-- Hailstone: answers the other characters until /bis opens the window here
+local function runInBackground()
+	isBackground = true
+	for _,name in ipairs(CHAT_EVENTS) do mq.unevent(name) end
+	mq.imgui.destroy('BISCheck')
+	mq.bind('/bis', bisCommand)
+	mq.delay(100)
+	actor:send({id='hello',Name=mq.TLO.Me.CleanName(),Class=mq.TLO.Me.Class.Name(),group=resolveGroupId()})
+	while isBackground do
+		mq.delay(1000, client.hasWork)
+		client.doWork(actorCallback)
+	end
+	initDB()
+	openGUI = true
+	for _,char in ipairs(group) do char.PingTime = mq.gettime() end
+	selectionChanged, fullSearch = true, true
 end
 
 local function init(args)
 	resolveArgs(args)
 
-	actor = actors.register(actorCallback)
+	actor = client.register(actors, actorCallback)
 	populateDZInfo()
-	if isBackground then
+	if isBackground and client.isHailstone() then
+		startedInBackground = true
+		runInBackground()
+	elseif isBackground then
 		mq.delay(100)
 		actor:send({id='hello',Name=mq.TLO.Me(),Class=mq.TLO.Me.Class.Name(),group=resolveGroupId()})
 		while true do
@@ -1895,6 +1982,13 @@ local function init(args)
 		end
 	end
 
+	for name,ingredient in pairs(bisConfig.StatFoodIngredients) do
+		table.insert(ingredientsArray, {Name=name, Location=ingredient.Location})
+	end
+	table.sort(ingredientsArray, function(a,b) return a.Name < b.Name end)
+end
+
+local function openWindow()
 	local zone = mq.TLO.Zone.ShortName()
 	-- Load item list for specific zone if inside raid instance for that zone
 	if bisConfig.ZoneMap[zone] then
@@ -1914,16 +2008,11 @@ local function init(args)
 		end
 	end
 
-	for name,ingredient in pairs(bisConfig.StatFoodIngredients) do
-		table.insert(ingredientsArray, {Name=name, Location=ingredient.Location})
-	end
-	table.sort(ingredientsArray, function(a,b) return a.Name < b.Name end)
-
 	addCharacter(mq.TLO.Me.CleanName(), mq.TLO.Me.Class.Name(), false, true)
 
-	mq.cmdf('%s /lua stop %s', broadcast, meta.name)
+	if not client.isHailstone() then mq.cmdf('%s /lua stop %s', broadcast, meta.name) end
 	mq.delay(500)
-	mq.cmdf('%s /lua run %s 0%s%s', broadcast, meta.name, resolveGroupId() and ' group' or '', debug and ' debug' or '')
+	startOthers()
 	mq.delay(500)
 
 	mq.event('meSayItems', 'You say, #*#', sayCallback, {keepLinks = true})
@@ -1943,9 +2032,12 @@ local function init(args)
 end
 
 init({...})
-local lastPingTime = mq.gettime() + 15000
+openWindow()
+local lastPingTime = mq.gettime() + (client.isHailstone() and -20000 or 15000)
 while openGUI do
-	mq.delay(1000)
+	mq.delay(1000, client.hasWork)
+	client.waitInGame()
+	client.doWork(actorCallback)
 	if rebroadcast then
 		gear = {}
 		itemChecks = {}
@@ -1953,7 +2045,7 @@ while openGUI do
 		for _,c in ipairs(group) do if c.Name ~= mq.TLO.Me.CleanName() then c.Offline = true printf('set %s offline', c.Name) end end
 
 		mq.delay(500)
-		mq.cmdf('%s /lua run %s 0%s%s', broadcast, meta.name, resolveGroupId() and ' group' or '', debug and ' debug' or '')
+		startOthers()
 		mq.delay(500)
 		selectionChanged = true
 		rebroadcast = false
@@ -1975,7 +2067,7 @@ while openGUI do
 	if curTime - lastPingTime > 25000 then
 		if debug then printf('send ping') end
 		doPing()
-		group[mq.TLO.Me.CleanName()].PingTime = curTime
+		if group[meta.toon] then group[meta.toon].PingTime = curTime end
 		lastPingTime = curTime
 	end
 	for _,char in ipairs(group) do
@@ -1985,4 +2077,13 @@ while openGUI do
 		end
 	end
 	mq.doevents()
+	if not openGUI and client.isHailstone() then
+		client.doWork(actorCallback)
+		actor:send({id='stop', Name=meta.toon, group=resolveGroupId()})
+		if startedInBackground then
+			db:close()
+			runInBackground()
+			openWindow()
+		end
+	end
 end

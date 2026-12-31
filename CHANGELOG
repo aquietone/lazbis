@@ -1,3 +1,7 @@
+3.8.0
+- Runs on the Hailstone client too, see README
+- Retry database writes correctly when the database was busy
+
 3.5.0
 - Add `group` startup argument which will limit all interactions to group keyed off the group leader so multiple groups can run BIS with separate drivers.
 - While running with `group` arg, changing selected characters will not result in switching broadcast modes.

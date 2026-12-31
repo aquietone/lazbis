@@ -33,6 +33,20 @@ In your `mq/config/ingame.cfg` (create one if it doesn't exist) add:
 ```
 The `/timed ${Math.Random[10,100]}` is just to help avoid database conflicts from multiple toons logging in. The script should retry as well anyways.  
 
+## Hailstone
+
+The script also runs on the [Hailstone client](https://github.com/projecthailstone/hailstone-client), as an add-on or copied to `scripts/lua/lazbis`. What is different there:
+
+- **Every character to be shown live has to run the script.** Without E3 (in HSMono) or MQ2DanNet it cannot be started on the others, so run `/lua run lazbis 0` on them, for example from `InGame.cfg`. It waits in the background without a window. `/lua run lazbis 0 dumpinv` also updates the offline data first.
+- On a character which runs in the background, `/bis` opens the window. Closing it goes back to the background.
+- With E3 or MQ2DanNet the others are started as on MacroQuest, and end with the window.
+- Only Hailstone clients on the same PC see each other, never MacroQuest clients.
+- The database is `scripts/config/lazbis/lazbis.db`. To keep your offline data, stop MacroQuest and copy `lazbis.db` from its `resources` folder to it (with `lazbis.db-wal`, if that is there and not empty).
+- There is no MQ2LinkDB. Clicking an item opens its window instead of linking it, by the id from your bags, your bank or `itemids.lua`. Items whose id is not known only give a message.
+- Choosing `Group` in the character list only filters who is shown.
+
+To build the add-on, run `python tools/make_hailstone_addon.py --client <hailstone-client> --out <release folder>`. The differences are in `bisclient.lua`. After changing `bis.lua`, write `itemids.lua` again with `tools/make_itemids.py`. `tests/multiclient.lua` tests several characters outside the game.
+
 ## Overview
 Lazarus BIS provides a live item tracker for all of your logged in characters.  
 It also writes the data to a local sqlite3 db to support showing offline characters as well.  
