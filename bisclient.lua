@@ -21,6 +21,13 @@ function client.waitInGame()
 	while not (mq.TLO.Me.CleanName() and mq.TLO.Me.Class.Name() and mq.TLO.Zone.ShortName()) do mq.delay(100) end
 end
 
+-- The name MacroQuest has for the server. Hailstone gives it as the login server lists it, '[] Project Lazarus'.
+function client.serverName()
+	local server = mq.TLO.EverQuest.Server()
+	if not server or not client.isHailstone() then return server end
+	return (server:gsub('^%[[^%]]*%]%s*', ''))
+end
+
 -- Hailstone scripts write only in a folder of their own.
 function client.dbPath(name)
 	if client.isHailstone() then return mq.configDir .. '/' .. name end

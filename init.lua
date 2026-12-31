@@ -6,7 +6,7 @@ aquietone, Kroaking, dlilah, ...
 
 Tracker lua script for all the good stuff to have on Project Lazarus server.
 ]]
-local meta			= {version = '3.8.0', name = string.match(string.gsub(debug.getinfo(1, 'S').short_src, '\\init.lua', ''), "[^\\]+$")}
+local meta			= {version = '3.8.1', name = string.match(string.gsub(debug.getinfo(1, 'S').short_src, '\\init.lua', ''), "[^\\]+$")}
 local mq			= require('mq')
 local ImGui			= require('ImGui')
 local bisConfig		= require('bis')
@@ -66,7 +66,7 @@ local hideOwnedSpells	= false
 local SPELL_TABLE_HEIGHT	= 300
 local spellColumnWidth		= 340
 
-local server		= mq.TLO.EverQuest.Server()
+local server		= client.serverName()
 local dbfmt			= "INSERT INTO Inventory VALUES ('%s','%s','%s','%s','%s','%s',%d,%d,'%s');\n"
 local db
 local actor
@@ -243,7 +243,13 @@ local function initTables()
 	if not foundSpells then
 		simpleExec([[CREATE TABLE IF NOT EXISTS Spells (Character TEXT NOT NULL, Class TEXT NOT NULL, Server TEXT NOT NULL, SpellName TEXT NOT NULL, Level INTEGER NOT NULL, Location TEXT NOT NULL)]])
 	end
-	-- check version and handle any migrations, none atm
+	-- 3.8.0 stored Hailstone's own name for the server. Characters which are there under the right one keep that data
+	local oldServer = mq.TLO.EverQuest.Server()
+	if oldServer ~= server then
+		for _,tableName in ipairs({'Inventory', 'Tradeskills', 'Spells'}) do
+			simpleExec(("UPDATE %s SET Server = '%s' WHERE Server = '%s' AND Character NOT IN (SELECT Character FROM %s WHERE Server = '%s')"):format(tableName, server, oldServer, tableName, server))
+		end
+	end
 	simpleExec(("INSERT INTO Settings VALUES ('Version', '%s') ON CONFLICT(Key) DO UPDATE SET Value = '%s'"):format(meta.version, meta.version))
 end
 

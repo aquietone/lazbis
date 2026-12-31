@@ -23,7 +23,7 @@ local function newClient(name, class, args, options)
 	end
 	local function value(path, search)
 		if path == 'hailstone.nativenameplatemanager' then if c.hailstone then return true end return nil end
-		if path == 'everquest.server' then return 'Test' elseif path == 'macroquest.path' then return data end
+		if path == 'everquest.server' then return c.hailstone and '[] Test' or 'Test' elseif path == 'macroquest.path' then return data end
 		if path == 'plugin' then return c.plugins[search] and search or nil end
 		if c.zoning then return nil end
 		if path == 'me' or path == 'me.cleanname' then return name elseif path == 'me.class' or path == 'me.class.name' then return class
@@ -196,6 +196,16 @@ local function plain(class)
 end
 local item = assert(plain('Cleric'), 'no plain cleric item in the list')
 
+------------------------------------ A database with the server's name of 3.8.0, '[] Test', and MacroQuest's, 'Test'
+do
+	local db = sqlite.open(data .. '/lazbis.db')
+	db:exec([[CREATE TABLE Inventory (Character TEXT NOT NULL, Class TEXT NOT NULL, Server TEXT NOT NULL, Slot TEXT NOT NULL, ItemName TEXT NOT NULL, Location TEXT NOT NULL, Count INTEGER NOT NULL, ComponentCount INTEGER NOT NULL, Category TEXT NOT NULL)]])
+	for _, r in ipairs({ { 'Olda', '[] Test' }, { 'Bothi', '[] Test' }, { 'Bothi', 'Test' }, { 'Macro', 'Test' }, { 'Elsewhere', 'Other' } }) do
+		db:exec(("INSERT INTO Inventory VALUES ('%s','Cleric','%s','Head','Cap','(worn)',1,0,'Test')"):format(r[1], r[2]))
+	end
+	db:close()
+end
+
 ------------------------------------ Hailstone, without a way to send commands
 local cleric = newClient('Cleria', 'Cleric', { '0' })
 cleric.items[item] = 4711
@@ -208,6 +218,15 @@ local shown = draw(warrior)
 check('the window finds a character which already ran', shown:find('column Cleria', 1, true))
 check('its item is shown with its place', shown:find(item .. ' (in bag1)', 1, true))
 check('its item is stored', #rows(("SELECT * FROM Inventory WHERE Character='Cleria' AND Count=1 AND ItemName='%s'"):format(item:gsub("'", "''"))) == 1)
+local function servers(name)
+	local t = {}
+	for _, r in ipairs(rows(("SELECT DISTINCT Server FROM Inventory WHERE Character='%s' ORDER BY Server"):format(name))) do t[#t + 1] = r.Server end
+	return table.concat(t, ',')
+end
+check('new data has the name MacroQuest uses', servers('Cleria') == 'Test')
+check('data of 3.8.0 is moved to it', servers('Olda') == 'Test')
+check('data which is there already is kept apart', servers('Bothi') == 'Test,[] Test' and #rows("SELECT * FROM Inventory WHERE Character='Bothi' AND Server='Test'") == 1)
+check('data from MacroQuest and other servers stays', servers('Macro') == 'Test' and servers('Elsewhere') == 'Other')
 check('tradeskills are stored', #rows("SELECT * FROM Tradeskills WHERE Character='Cleria'") == 7)
 check('missing spells are stored', #rows("SELECT * FROM Spells WHERE Character='Cleria'") > 5)
 
